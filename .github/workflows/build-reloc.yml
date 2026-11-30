@@ -1,0 +1,209 @@
+# Build Reloc v1.0.7 — grantleo custom build (unsigned IPA)
+#
+# Place this file at .github/workflows/build-reloc.yml in the fork
+# grantleo-del/Reloc. It is triggered manually only (workflow_dispatch).
+#
+# What it does NOT do:
+# - It never prints, logs, or uploads the MFi credential files themselves,
+#   their contents, or their base64 values. The two Secrets are only read
+#   into environment variables and decoded straight to disk.
+# - It never uploads Reloc/Resources/MFi/* as an artifact. The only artifact
+#   is the finished .ipa (which, like the official/tutu IPA, does contain the
+#   MFi files inside the app bundle — treat the downloaded .ipa as sensitive
+#   and do not share it publicly).
+# - It never commits anything back to the repo.
+#
+# Required repository Secrets (grantleo-del/Reloc -> Settings -> Secrets and
+# variables -> Actions):
+# - MFI_CERTIFICATE_P7B_B64 : base64 (single line, no line breaks) of
+#   Reloc/Resources/MFi/certificate.p7b
+# - MFI_IDENTITY_PK8_B64    : base64 (single line, no line breaks) of
+#   Reloc/Resources/MFi/identity.pk8
+# If either Secret is missing or empty, the job fails immediately BEFORE
+# building, so it can never silently produce a package without credentials.
+
+name: Build Reloc (grantleo custom)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      BUNDLE_ID: com.grantleo.reloc
+      IPA_NAME: Reloc-1.0.7-grantleo.ipa
+      # Pinned to the reviewed commit, NOT to tag v1.0.7.
+      # Tag v1.0.7 points at 31d43fb; HEAD 0c96a84 is two README-only commits
+      # later (code identical, but pin the exact commit that was reviewed).
+      CHECKOUT_REF: 0c96a84209c8ab3b3b62ea28e77676d5539c9dd0
+
+    steps:
+      - name: Checkout fork at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: grantleo-del/Reloc
+          ref: ${{ env.CHECKOUT_REF }}
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls /Applications/ | grep -i '^Xcode' || true
+          # Prefer Xcode 27.1 (the SDK the backup IPA was built with) when
+          # present; fall back to the image default instead of failing.
+          # The exact 27.1 app path was NOT verified in advance.
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          else
+            echo "Xcode_27.1.app not found on this image; using the default Xcode."
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Restore MFi credentials from Secrets (fail fast if missing)
+        shell: bash
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERTIFICATE_P7B_B64 }}
+          MFI_KEY_B64: ${{ secrets.MFI_IDENTITY_PK8_B64 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, os, sys
+
+          def load(name, dest):
+              raw = os.environ.get(name, "")
+              if not raw.strip():
+                  print(f"::error::Missing Secret {name}; refusing to build a package without MFi credentials.", file=sys.stderr)
+                  sys.exit(1)
+              try:
+                  data = base64.b64decode(raw, validate=True)
+              except Exception:
+                  print(f"::error::Secret {name} is not valid base64.", file=sys.stderr)
+                  sys.exit(1)
+              # RLMFiSigner rejects empty files and anything over 16384 bytes.
+              if not (1 <= len(data) <= 16384):
+                  print(f"::error::Decoded {name} has an invalid length; refusing to continue.", file=sys.stderr)
+                  sys.exit(1)
+              if data[0] != 0x30:  # DER SEQUENCE tag; both files are DER-encoded
+                  print(f"::error::Decoded {name} does not look like DER data.", file=sys.stderr)
+                  sys.exit(1)
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              with open(dest, "wb") as f:
+                  f.write(data)
+              print(f"Decoded {dest} OK (length within the 1..16384 byte range).")
+
+          load("MFI_CERT_B64", "Reloc/Resources/MFi/certificate.p7b")
+          load("MFI_KEY_B64", "Reloc/Resources/MFi/identity.pk8")
+          PY
+          ls -l Reloc/Resources/MFi/
+
+      - name: Change Bundle ID to com.grantleo.reloc
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+
+          # Only the identity fields in project.yml and the generated
+          # Info.plist path. Do NOT touch source logic: the strings
+          # dev.reloc.virtual-accessory / dev.reloc.virtual.* in
+          # RLVirtualAccessoryTransport.m and AccessoryLocationSession.swift
+          # are internal dispatch-queue / error-domain names, not the Bundle ID.
+          yml = pathlib.Path("project.yml")
+          text = yml.read_text()
+          assert "PRODUCT_BUNDLE_IDENTIFIER: dev.reloc.ios" in text
+          text = text.replace("PRODUCT_BUNDLE_IDENTIFIER: dev.reloc.ios",
+                              "PRODUCT_BUNDLE_IDENTIFIER: com.grantleo.reloc")
+          text = text.replace("bundleIdPrefix: dev.reloc",
+                              "bundleIdPrefix: com.grantleo")
+          text = text.replace("CFBundleURLName: dev.reloc.ios",
+                              "CFBundleURLName: com.grantleo.reloc")
+          yml.write_text(text)
+
+          plist = pathlib.Path("Reloc/Info.plist")
+          ptext = plist.read_text()
+          assert "dev.reloc.ios" in ptext
+          ptext = ptext.replace("dev.reloc.ios", "com.grantleo.reloc")
+          plist.write_text(ptext)
+          PY
+          echo "--- project.yml / Info.plist after Bundle ID change ---"
+          grep -n "com.grantleo" project.yml Reloc/Info.plist
+          if grep -rn "dev\.reloc\.ios" project.yml Reloc/Info.plist; then
+            echo "::error::dev.reloc.ios still present in project.yml or Reloc/Info.plist" >&2
+            exit 1
+          fi
+          # URL Scheme must stay 'reloc' (reloc://start, reloc://stop, ...).
+          grep -q "<string>reloc</string>" Reloc/Info.plist
+          echo "URL Scheme 'reloc' unchanged."
+          git diff --stat
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          test -d Reloc.xcodeproj
+
+      - name: Build (unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify built app and MFi files are inside it
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release-iphoneos/Reloc.app"
+          test -d "$APP"
+          test -s "$APP/MFi/certificate.p7b"
+          test -s "$APP/MFi/identity.pk8"
+          python3 - <<'PY'
+          import plistlib
+          d = plistlib.load(open("build/DerivedData/Build/Products/Release-iphoneos/Reloc.app/Info.plist", "rb"))
+          assert d["CFBundleIdentifier"] == "com.grantleo.reloc", d["CFBundleIdentifier"]
+          assert d["CFBundleShortVersionString"] == "1.0.7"
+          assert d["CFBundleVersion"] == "8"
+          print("Built app Bundle ID / version OK:", d["CFBundleIdentifier"], d["CFBundleShortVersionString"], "build", d["CFBundleVersion"])
+          PY
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf build/Payload && mkdir -p build/Payload
+          ditto build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
+          (cd build && zip -qr "Reloc-1.0.7-grantleo.ipa" Payload)
+          ls -lh "build/Reloc-1.0.7-grantleo.ipa"
+          shasum -a 256 "build/Reloc-1.0.7-grantleo.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reloc-1.0.7-grantleo-ipa
+          path: build/Reloc-1.0.7-grantleo.ipa
+          if-no-files-found: error
+          # Short retention on purpose: the .ipa contains the MFi files
+          # inside its bundle, like the official/tutu IPA did.
+          retention-days: 7
