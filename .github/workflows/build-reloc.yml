@@ -33,7 +33,7 @@ permissions:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       BUNDLE_ID: com.grantleo.reloc
@@ -55,13 +55,19 @@ jobs:
         run: |
           set -euo pipefail
           ls /Applications/ | grep -i '^Xcode' || true
-          # Prefer Xcode 27.1 (the SDK the backup IPA was built with) when
-          # present; fall back to the image default instead of failing.
-          # The exact 27.1 app path was NOT verified in advance.
+          # macos-26 image: use its default Xcode (26.x). The backup IPA was
+          # built with SDK 27.1, but the source only needs iOS 16.0 / Swift 5.0
+          # and has been built with Xcode 16.4 before; SDK version does not
+          # change the app's features or Bundle ID.
+          # Prefer Xcode 27.1 if present, else 26.x, else image default.
           if [ -d /Applications/Xcode_27.1.app ]; then
             sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+          elif [ -d /Applications/Xcode_26.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.2.app/Contents/Developer
+          elif [ -d /Applications/Xcode_26.1.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.1.app/Contents/Developer
           else
-            echo "Xcode_27.1.app not found on this image; using the default Xcode."
+            echo "No Xcode 27.1/26.x app found; using the image default Xcode."
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
